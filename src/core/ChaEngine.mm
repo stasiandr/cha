@@ -30,6 +30,19 @@ static double ChaMillisSinceStart() {
 }
 @end
 
+// ⌘Z or ⇧⌘Z (no ⌃ or ⌥) on a page's window, which is Chromium's.
+static BOOL ChaIsPageUndo(NSEvent* event) {
+  const NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
+                                    (NSEventModifierFlagCommand | NSEventModifierFlagShift |
+                                     NSEventModifierFlagControl | NSEventModifierFlagOption);
+  if (event.keyCode != 6 /* Z, whatever the layout */ ||
+      (mods != NSEventModifierFlagCommand && mods != (NSEventModifierFlagCommand | NSEventModifierFlagShift))) {
+    return NO;
+  }
+  NSWindow* window = event.window ?: [NSApp keyWindow];
+  return window && [NSStringFromClass([window class]) hasPrefix:@"Cef"];
+}
+
 @implementation ChaApplication
 - (BOOL)isHandlingSendEvent {
   return handlingSendEvent_;
@@ -51,8 +64,13 @@ static double ChaMillisSinceStart() {
   // window is Chromium's and answers its own shortcuts before the menu does
   // (⌘T opened a Chromium window). The Edit items send copy:/paste:… to the
   // first responder, so in a page they still reach the page.
+  // Except ⌘Z and ⇧⌘Z over a page: the page has them first, as in Chrome.
+  // Miro's board undoes on its own keydown and never saw it behind the
+  // menu's Undo; a page that leaves them alone is undone by the tab
+  // (ChaTab's OnKeyEvent).
   if (event.type == NSEventTypeKeyDown &&
       (event.modifierFlags & NSEventModifierFlagCommand) &&
+      !ChaIsPageUndo(event) &&
       [self.mainMenu performKeyEquivalent:event]) {
     return;
   }

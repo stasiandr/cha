@@ -324,6 +324,58 @@ enum TestScenarios {
                 NSApp.terminate(nil)
             }
 
+        case "editkeys":
+            // ⌘Z and the other editing shortcuts reach the page first, as in
+            // Chrome: Miro's board undoes on its own keydown. A text field
+            // that leaves them alone still gets undo, copy and paste.
+            let page = "data:text/html,<title>Keys</title><textarea id=t></textarea><script>"
+                + "window.seen = [];"
+                + "addEventListener('keydown', e => { if (!e.metaKey) return; const k = (e.shiftKey ? 'shift+' : '') + e.key.toLowerCase();"
+                + " window.seen.push(k); if (document.activeElement.id !== 't') e.preventDefault(); });"
+                + "</script>"
+            func press(_ code: CGKeyCode, shift: Bool = false) {
+                guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) else { return }
+                cg.flags = shift ? [.maskCommand, .maskShift] : [.maskCommand]
+                guard let key = NSEvent(cgEvent: cg), let window = controller.activeTab?.nativeWindow,
+                    let routed = NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: key.modifierFlags,
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, characters: key.characters ?? "", charactersIgnoringModifiers: key.charactersIgnoringModifiers ?? "",
+                        isARepeat: false, keyCode: code)
+                else { return }
+                NSApp.sendEvent(routed)
+            }
+            at(1) { controller.newTab(url: page) }
+            at(3) {
+                // The page's window key, as when the user clicked into it: then
+                // the menu's Undo is live and used to take ⌘Z first.
+                controller.activeTab?.nativeWindow?.makeKey()
+                NSLog("EDITKEYS key window %@, Undo enabled %d", NSApp.keyWindow.map { NSStringFromClass(type(of: $0)) } ?? "-",
+                    NSApp.mainMenu?.item(withTitle: "Edit")?.submenu?.item(withTitle: "Undo").map { item in
+                        (NSApp.target(forAction: item.action!) != nil) ? 1 : 0 } ?? -1)
+                controller.activeTab?.executeJavaScript("document.body.focus()")
+                press(6)  // ⌘Z
+                press(6, shift: true)  // ⇧⌘Z
+                press(16)  // ⌘Y
+            }
+            at(4.5) { controller.activeTab?.executeJavaScript("document.title = 'SEEN ' + window.seen.join(',')") }
+            at(5) {
+                let title = controller.activeTab?.title ?? "-"
+                SpaceChecks.check("⌘Z reaches the page", title.contains("SEEN z"), title)
+                SpaceChecks.check("so do ⇧⌘Z and ⌘Y", title.contains("shift+z") && title.contains(",y"), title)
+                // A text field: typed, then ⌘Z undoes it.
+                controller.activeTab?.executeJavaScript(withUserGesture:
+                    "const t = document.getElementById('t'); t.focus(); document.execCommand('insertText', false, 'hello');")
+            }
+            at(6) { press(6) }
+            at(7) { controller.activeTab?.executeJavaScript("document.title = 'TEXT [' + document.getElementById('t').value + ']'") }
+            at(7.5) {
+                let title = controller.activeTab?.title ?? "-"
+                SpaceChecks.check("in a text field ⌘Z still undoes", title == "TEXT []", title)
+                NSLog("CHECKS passed=%d failed=%d", SpaceChecks.passed, SpaceChecks.failed)
+                NSApp.terminate(nil)
+            }
+
         case "quitkey":
             // ⌘Q as the keyboard sends it, with the page's window in front.
             at(2.5) {

@@ -378,6 +378,13 @@ if [ "$code" -ne 0 ] || ! grep -q 'CHECKS passed=[0-9]* failed=0' build/check/ne
   echo "new-tab links FAILED"; failed=$((failed + 1))
 fi
 
+step "⌘Z and ⇧⌘Z reach the page first; a text field is still undone"
+run_scenario editkeys 30; code=$?
+grep -E 'CHECK ' build/check/editkeys.log | sed 's/^.*cha\[[^]]*\] //'
+if [ "$code" -ne 0 ] || ! grep -q 'CHECKS passed=[0-9]* failed=0' build/check/editkeys.log; then
+  echo "editkeys FAILED"; failed=$((failed + 1))
+fi
+
 step "the window comes back (⌘N)"
 run_scenario window 20; code=$?
 grep -E 'CHECK ' build/check/window.log | sed 's/^.*cha\[[^]]*\] //'

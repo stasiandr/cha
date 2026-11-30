@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 #include <string>
 
+#include "include/cef_keyboard_handler.h"
 #include "include/cef_browser.h"
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_client.h"
@@ -462,6 +463,7 @@ class TabHost : public CefClient,
                 public CefFindHandler,
                 public CefLifeSpanHandler,
                 public CefLoadHandler,
+                public CefKeyboardHandler,
                 public CefWindowDelegate {
  public:
   TabHost(ChaTab* tab, const std::string& url, const CefRect& bounds,
@@ -484,6 +486,30 @@ class TabHost : public CefClient,
   CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+
+  // ⌘Z / ⇧⌘Z come to the page first (ChaApplication's sendEvent): a page
+  // that undoes on its own keydown (Miro's board) gets them. One that leaves
+  // them alone (a text field) gets the undo or redo here, after it.
+  using CefWindowDelegate::OnKeyEvent;  // The window's, a different one.
+  bool OnKeyEvent(CefRefPtr<CefBrowser> browser, const CefKeyEvent& event, CefEventHandle) override {
+    const uint32_t mods = event.modifiers & (EVENTFLAG_COMMAND_DOWN | EVENTFLAG_SHIFT_DOWN |
+                                             EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN);
+    if (event.type != KEYEVENT_RAWKEYDOWN || event.windows_key_code != 'Z' ||
+        !(mods & EVENTFLAG_COMMAND_DOWN) || (mods & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN))) {
+      return false;
+    }
+    CefRefPtr<CefFrame> frame = browser ? browser->GetFocusedFrame() : nullptr;
+    if (!frame) {
+      return false;
+    }
+    if (mods & EVENTFLAG_SHIFT_DOWN) {
+      frame->Redo();
+    } else {
+      frame->Undo();
+    }
+    return true;
+  }
 
   // Links that ask for a new tab or window become cha's tabs; otherwise
   // Chromium opens a browser window of its own, tab strip and all.
