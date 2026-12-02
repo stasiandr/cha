@@ -214,7 +214,8 @@ final class LittleWindowController: NSObject, ObservableObject, NSWindowDelegate
 
     // The page moves to the main window as it is: same browser, no reload.
     func openInMain() {
-        guard let main, let tab else { return }
+        // The window it came from, or the one in front if that one closed.
+        guard let main = main ?? BrowserController.front, let tab else { return }
         movedToMain = true
         if let native = tab.nativeWindow, native.parent != nil { window.removeChildWindow(native) }
         // The little window goes first, then the page moves: closing it
@@ -265,11 +266,11 @@ final class LittleWindowController: NSObject, ObservableObject, NSWindowDelegate
     // A page in the little window that opens another window: that goes to
     // the main window, the little one stays for the task at hand.
     func tab(_ tab: ChaTab, requestsNewTabWithURL url: String) {
-        main?.newTab(url: url)
+        (main ?? BrowserController.front)?.newTab(url: url)
     }
 
     func tabDidClose(_ tab: ChaTab) {
-        main?.littleTabClosed()
+        (main ?? BrowserController.front)?.littleTabClosed()
         if !movedToMain, window.isVisible { window.close() }
     }
 }

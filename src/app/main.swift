@@ -59,6 +59,8 @@ final class Launcher: NSObject, ChaEngineDelegate {
             NSApp.activate(ignoringOtherApps: true)
         }
         controller.showWindow()
+        // The other windows open again where they were.
+        controller.restoreWindows(controller.store.launchState.windows ?? [])
         URLOpener.shared.install()
         URLOpener.shared.controller = controller
         controller.startCalendar()

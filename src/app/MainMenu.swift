@@ -54,6 +54,7 @@ enum MainMenu {
 
         let file = NSMenu(title: "File")
         file.add("New Window", "n", target, #selector(MenuTarget.showWindow))
+        file.add("Close Window", "w", target, #selector(MenuTarget.closeWindow), [.command, .shift])
         file.add("New Tab", "t", target, #selector(MenuTarget.newTab))
         file.add("Close Tab", "w", target, #selector(MenuTarget.closeTab))
         file.add(
@@ -256,7 +257,13 @@ final class MenuTarget: NSObject, NSMenuItemValidation {
     }
 
     static let shared = MenuTarget()
-    var controller: BrowserController?
+    // The window in front (a page's window counts as its browser window's),
+    // else the one the menu was built with.
+    private weak var builtWith: BrowserController?
+    var controller: BrowserController? {
+        get { BrowserController.front ?? builtWith }
+        set { builtWith = newValue }
+    }
 
     @objc func newTab() { controller?.openCommandBar(mode: .newTab) }
     // In a little window ⌘W closes the window, not a tab of the main one.
@@ -321,7 +328,15 @@ final class MenuTarget: NSObject, NSMenuItemValidation {
     @objc func printPage() { controller?.chromeCommand(ChaCommand.Chrome.print) }
     @objc func devTools() { controller?.chromeCommand(ChaCommand.Chrome.devTools) }
     @objc func viewSource() { controller?.chromeCommand(ChaCommand.Chrome.viewSource) }
-    @objc func showWindow() { controller?.showMainWindow() }
+    @objc func showWindow() { controller?.openNewWindow() }
+    // ⌘⇧W: the window in front, as its red button does.
+    @objc func closeWindow() {
+        if let little = LittleWindowController.key {
+            little.close()
+        } else {
+            controller?.window?.performClose(nil)
+        }
+    }
     @objc func makeDefaultBrowser() { URLOpener.makeDefault() }
     @objc func pictureInPicture() { controller?.togglePictureInPicture() }
     @objc func findInPage() { controller?.openFindBar() }

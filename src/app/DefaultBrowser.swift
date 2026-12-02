@@ -12,6 +12,8 @@ final class URLOpener: NSObject {
         didSet { flush() }
     }
     private var pending: [String] = []
+    // Links go to the window in front (the first one, once it exists).
+    private var target: BrowserController? { controller == nil ? nil : BrowserController.front ?? controller }
 
     // Installed before the app finishes launching (the launch link is
     // already queued then) and again once CEF is up, in case it set its own.
@@ -35,7 +37,7 @@ final class URLOpener: NSObject {
         // LaunchServices activated cha before handing over the link, which
         // raised every cha window over the app the link came from: the main
         // window goes back behind that app's window.
-        if let number = caller?.number { controller?.sendMainWindow(behind: number) }
+        if let number = caller?.number { target?.sendMainWindow(behind: number) }
         let senderApp = sender.flatMap { NSRunningApplication(processIdentifier: pid_t($0))?.localizedName }
         Diagnostics.linkLog(String(
             format: "link from %@ (pid %d), front %@, caller window %@, mouse %@", senderApp ?? "-",
@@ -110,7 +112,7 @@ final class URLOpener: NSObject {
     }
 
     private func flush() {
-        guard let controller, controller.window != nil, !pending.isEmpty else { return }
+        guard let controller = target, controller.window != nil, !pending.isEmpty else { return }
         let urls = pending
         pending = []
         // Like Little Arc: each link opens in a little window over the app

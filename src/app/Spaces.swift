@@ -23,16 +23,17 @@ extension BrowserController {
 
     // The spaces either side of the open one, for the pager.
     // The secret space has none: it is left by a space icon, not a swipe.
+    // Spaces another window shows are skipped.
     var leftSpace: SpaceData? {
         if let id = pageNeighbor.left { return space(id) }
-        let visible = visibleSpaces
+        let visible = switchableSpaces
         guard let index = visible.firstIndex(where: { $0.id == activeSpaceID }) else { return nil }
         return index > 0 ? visible[index - 1] : nil
     }
 
     var rightSpace: SpaceData? {
         if let id = pageNeighbor.right { return space(id) }
-        let visible = visibleSpaces
+        let visible = switchableSpaces
         guard let index = visible.firstIndex(where: { $0.id == activeSpaceID }) else { return nil }
         return index + 1 < visible.count ? visible[index + 1] : nil
     }
@@ -41,9 +42,15 @@ extension BrowserController {
 
     // Clicking an icon, ⌃1…⌃9 and ⌥⌘←/→ slide the sidebar over to the
     // space, the way a swipe would.
+    // A space another window shows: that window comes forward instead, and
+    // this one stays as it is (a space is in one window at most).
     func selectSpace(_ id: UUID, animated: Bool = true) {
         guard id != activeSpaceID, let target = spaces.firstIndex(where: { $0.id == id })
         else { return }
+        if let other = otherWindow(showing: id) {
+            other.bringToFront()
+            return
+        }
         if sidebarPage != .tabs { sidebarPage = .tabs }
         let width = sidebarWidth
         guard animated, sidebarVisible, !pageAnimating else {
@@ -114,8 +121,9 @@ extension BrowserController {
         Diagnostics.mark("space-switched")
     }
 
+    // Spaces other windows show are passed over.
     func cycleSpace(by delta: Int) {
-        let visible = visibleSpaces
+        let visible = switchableSpaces
         guard let current = visible.firstIndex(where: { $0.id == activeSpaceID }) else { return }
         guard visible.count > 1 else { return }
         let next = (current + delta + visible.count) % visible.count
@@ -151,8 +159,10 @@ extension BrowserController {
     // Back to the space that was open before, or the first one.
     func leaveSecretSpace() {
         guard inSecretSpace else { return }
-        let back = lastVisibleSpaceID.flatMap { id in visibleSpaces.first { $0.id == id } }
-        selectSpace((back ?? visibleSpaces[0]).id)
+        // One no other window shows, if there is one.
+        let free = switchableSpaces
+        let back = lastVisibleSpaceID.flatMap { id in free.first { $0.id == id } }
+        selectSpace((back ?? free.first ?? visibleSpaces[0]).id)
     }
 
     // MARK: Two-finger swipe
@@ -275,6 +285,10 @@ extension BrowserController {
     }
 
     func editSpace(_ id: UUID) {
+        if let other = otherWindow(showing: id) {
+            other.bringToFront()
+            return other.editSpace(id)
+        }
         if id != activeSpaceID { selectSpace(id, animated: false) }
         sidebarPage = .editSpace(id, isNew: false)
     }
@@ -282,7 +296,7 @@ extension BrowserController {
     func updateSpace(_ id: UUID, _ body: (inout SpaceData) -> Void) {
         guard let index = spaces.firstIndex(where: { $0.id == id }) else { return }
         body(&spaces[index])
-        if id == activeSpaceID { applySpaceTint() }
+        store.window(showing: id)?.applySpaceTint()
         scheduleSave()
     }
 
@@ -319,11 +333,17 @@ extension BrowserController {
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         for tab in space.tabs { unload(tab.id) }
-        if id == activeSpaceID {
-            let visible = visibleSpaces.filter { $0.id != id }
-            let before = spaces[..<index].last(where: { !$0.isSecret })
-            let back = space.isSecret ? lastVisibleSpaceID.flatMap { self.space($0) } : nil
-            commitSpace((back ?? before ?? visible[0]).id)
+        // The window showing it moves to a space no other window shows; a
+        // window with none left to go to closes (never the last one).
+        if let shower = store.window(showing: id) {
+            let free = shower.switchableSpaces.filter { $0.id != id }
+            let before = spaces[..<index].last { !$0.isSecret && free.contains($0) }
+            let back = space.isSecret ? shower.lastVisibleSpaceID.flatMap { b in free.first { $0.id == b } } : nil
+            if let next = back ?? before ?? free.first {
+                shower.commitSpace(next.id)
+            } else if store.windows.count > 1 {
+                shower.window?.performClose(nil)
+            }
         }
         spaces.removeAll { $0.id == id }
         history.forget(space: id)
@@ -371,10 +391,10 @@ extension BrowserController {
         guard let space = space(spaceID), space.profileID != profileID else { return }
         updateSpace(spaceID) { $0.profileID = profileID }
         for tab in space.tabs { unload(tab.id) }
-        if spaceID == activeSpaceID {
-            let open = activeTabID
+        if let shower = store.window(showing: spaceID) {
+            let open = shower.activeTabID
             if let open, favorites.contains(where: { $0.id == open }) { unload(open) }
-            activateTab(open, transition: .none)
+            shower.activateTab(open, transition: .none)
         }
     }
 

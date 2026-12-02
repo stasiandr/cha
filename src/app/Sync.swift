@@ -58,13 +58,16 @@ final class ChaSync {
 
     private var saved = Saved()
     private var client: SyncClient?
-    private weak var controller: BrowserController?
+    // The window that started it, or the one in front once that one closed
+    // (the spaces are the same in every window).
+    private weak var first: BrowserController?
+    private var controller: BrowserController? { first ?? BrowserController.front }
     private var pushWork: DispatchWorkItem?
     private var pulling = false
     let state = SyncState.shared
 
     init(controller: BrowserController) {
-        self.controller = controller
+        first = controller
         if let data = try? Data(contentsOf: stateFile), let s = try? JSONDecoder().decode(Saved.self, from: data) {
             saved = s
         }

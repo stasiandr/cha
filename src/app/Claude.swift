@@ -534,7 +534,8 @@ final class ClaudeTools {
     // MARK: Dispatch
 
     func call(_ name: String, _ args: [String: Any], done: @escaping Done) {
-        guard let controller = ClaudeServer.shared.controller else {
+        // The window in front: its space is the one "in front" for Claude.
+        guard let controller = BrowserController.front ?? ClaudeServer.shared.controller else {
             return done(Self.failure("cha is still starting."))
         }
         switch name {

@@ -392,6 +392,17 @@ if [ "$code" -ne 0 ] || ! grep -q 'CHECKS passed=[0-9]* failed=0' build/check/wi
   echo "window FAILED"; failed=$((failed + 1))
 fi
 
+step "more windows: ⌘N, a space in one window, favourites move, closing one, reopened at launch"
+run_scenario windows 40; code=$?
+# The same profile again, as after a restart: the second window is back.
+CHA_HEADLESS=$headless CHA_TEST=windows-relaunch CHA_PROFILE="$PWD/build/check/profile-windows" \
+  build/cha.app/Contents/MacOS/cha >build/check/windows-relaunch.log 2>&1; rcode=$?
+grep -E 'CHECK ' build/check/windows.log build/check/windows-relaunch.log | sed 's/^.*cha\[[^]]*\] //'
+if [ "$code" -ne 0 ] || ! grep -q 'CHECKS passed=[0-9]* failed=0' build/check/windows.log \
+  || [ "$rcode" -ne 0 ] || ! grep -q 'CHECKS passed=[0-9]* failed=0' build/check/windows-relaunch.log; then
+  echo "windows FAILED"; failed=$((failed + 1))
+fi
+
 step "⌘Q with a page in front, and the close button"
 for sc in quitkey closewindow; do
   if run_scenario "$sc" 15 && grep -q 'TIMING shutdown-done' "build/check/$sc.log"; then

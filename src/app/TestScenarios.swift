@@ -262,6 +262,12 @@ enum TestScenarios {
                 NSApp.terminate(nil)
             }
 
+        case "windows":
+            runWindows(controller)
+
+        case "windows-relaunch":
+            runWindowsRelaunch(controller)
+
         case "newtablinks":
             // Links that ask for a new tab must become cha's tabs, never a
             // window of Chromium's own: ⌘T with a page in front, then ⌘-click.

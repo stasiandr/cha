@@ -1,32 +1,35 @@
 import AppKit
+import Combine
 import SwiftUI
 
-// Owns the window, the spaces/tabs state and the CEF tab windows. A tab is a
-// separate frameless CEF window attached as a child of the main window, so
-// only the active tab's window is visible and it tracks the content area.
+// One browser window: its sidebar, the space it shows and the CEF tab
+// windows it holds. A tab is a separate frameless CEF window attached as a
+// child of the window, so only the active tab's window is visible and it
+// tracks the content area. What every window shares (spaces, tabs, pages)
+// is in BrowserStore (Windows.swift); the properties below forward to it so
+// the code reads as it did with one window.
 final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     ChaTabDelegate
 {
-    @Published var spaces: [SpaceData] {
-        didSet {
-            Diagnostics.secretProfileID = spaces.first(where: \.isSecret)?.profileID?.uuidString
-            scheduleOrphanSweep()
-        }
-    }
+    let store: BrowserStore
+    private var storeChange: AnyCancellable?
+
+    var spaces: [SpaceData] { get { store.spaces } set { store.spaces = newValue } }
+    // Shown by this window only (a space is in one window at most).
     @Published var activeSpaceID: UUID
     // The visible space open before the secret one, to go back to.
     var lastVisibleSpaceID: UUID?
     // Favourites are shared by every space, as in Arc.
-    @Published var favorites: [TabData] { didSet { scheduleOrphanSweep() } }
-    @Published var archive: [ArchivedTab]
-    @Published var profiles: [ProfileData]
-    @Published var favicons: [UUID: NSImage] = [:]
-    @Published var loadingTabs: Set<UUID> = []
+    var favorites: [TabData] { get { store.favorites } set { store.favorites = newValue } }
+    var archive: [ArchivedTab] { get { store.archive } set { store.archive = newValue } }
+    var profiles: [ProfileData] { get { store.profiles } set { store.profiles = newValue } }
+    var favicons: [UUID: NSImage] { get { store.favicons } set { store.favicons = newValue } }
+    var loadingTabs: Set<UUID> { get { store.loadingTabs } set { store.loadingTabs = newValue } }
     /// Tabs Claude worked on in the last few seconds (a sparkle on their row).
-    @Published var claudeTabs: Set<UUID> = []
+    var claudeTabs: Set<UUID> { get { store.claudeTabs } set { store.claudeTabs = newValue } }
     // What tabs play (Media.swift): the sidebar's speakers and mini player.
-    @Published var media: [UUID: MediaState] = [:]
-    @Published var lastPlayedTab: UUID?
+    var media: [UUID: MediaState] { get { store.media } set { store.media = newValue } }
+    var lastPlayedTab: UUID? { get { store.lastPlayedTab } set { store.lastPlayedTab = newValue } }
     // The Boost editor (Boosts.swift): the site it edits, its panel, Zap mode.
     @Published var boostSite: String?
     var boostPanel: NSPanel?
@@ -42,12 +45,18 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     var lastExtensionPopup: String?
     var syncPanel: NSPanel?
     #if CHA_SYNC
-    var sync: ChaSync?
+    var sync: ChaSync? { get { store.sync } set { store.sync = newValue } }
     #endif
     // Search All Tabs (TabSearch.swift): pages' text asked of the renderer.
-    var pageTextRequests: [String: (String) -> Void] = [:]
+    var pageTextRequests: [String: (String) -> Void] {
+        get { store.pageTextRequests }
+        set { store.pageTextRequests = newValue }
+    }
     @Published var zapping = false
-    @Published var miniPlayerDismissed: Set<UUID> = []
+    var miniPlayerDismissed: Set<UUID> {
+        get { store.miniPlayerDismissed }
+        set { store.miniPlayerDismissed = newValue }
+    }
     @Published var sidebarVisible = true
     @Published var isFullscreen = false
     /// A page in full screen (its video's ⛶): which tab, and what to put
@@ -120,37 +129,43 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     var swipeMonitor: Any?
     var swipe = SwipeTracker()
     private var appearanceObservation: NSKeyValueObservation?
-    private(set) var liveTabs: [UUID: ChaTab] = [:]
-    private(set) var tabIDsByObject: [ObjectIdentifier: UUID] = [:]
-    // Pages visited, for the command bar; the address each tab last counted.
-    let history = History()
+    // Every window's pages, by tab (the window holding one is its delegate).
+    var liveTabs: [UUID: ChaTab] { store.liveTabs }
+    var tabIDsByObject: [ObjectIdentifier: UUID] { store.tabIDsByObject }
+    // Pages visited, for the command bar.
+    var history: History { store.history }
     // Pages' text, for Search All Tabs (TabSearch.swift).
-    let tabText = TabTextStore()
-    private var visitedURL: [UUID: String] = [:]
-    private var saveScheduled = false
+    var tabText: TabTextStore { store.tabText }
 
-    override init() {
-        let state = Persistence.load()
-        spaces = state.spaces
-        Diagnostics.secretProfileID = state.spaces.first(where: \.isSecret)?.profileID?.uuidString
-        favorites = state.favorites ?? []
-        archive = state.archive ?? []
-        profiles = state.profiles ?? []
-        let saved = state.activeSpaceID
+    // The first window: the state on disk.
+    override convenience init() {
+        self.init(store: BrowserStore(), spaceID: nil)
+    }
+
+    // A window on |spaceID|, or on the saved space for the first one.
+    init(store: BrowserStore, spaceID: UUID?) {
+        self.store = store
+        let state = store.launchState
+        let saved = spaceID ?? state.activeSpaceID
         // The secret space never opens by itself: a launch starts in a
         // visible one.
-        let visible = state.spaces.filter { !$0.isSecret }
+        let visible = store.spaces.filter { !$0.isSecret }
         activeSpaceID =
             visible.contains { $0.id == saved } ? saved! : visible[0].id
         sidebarWidth = CGFloat(state.sidebarWidth ?? 225)
         super.init()
         sidebarFraction = CGFloat(state.sidebarFraction ?? Double(sidebarWidth) / 1280)
-        loadSavedFavicons()
+        // Every window's sidebar follows the shared state.
+        storeChange = store.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        store.add(self)
     }
 
     // MARK: - Window
 
-    func showWindow() {
+    // |frame|: where a window other than the first goes (restored, or
+    // cascaded from the one in front).
+    func showWindow(frame: NSRect? = nil) {
+        let isFirst = store.windows.first === self
         let window = BrowserWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
             styleMask: [
@@ -215,6 +230,7 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
             if Diagnostics.screenMissing {
                 NSLog("SCREEN %d is not connected: running off screen", Diagnostics.screenIndex ?? -1)
             }
+            if let frame { window.setFrame(NSRect(origin: window.frame.origin, size: frame.size), display: false) }
             window.setFrameOrigin(Diagnostics.offscreenOrigin)
             window.orderFront(nil)
         } else if let index = Diagnostics.screenIndex {
@@ -238,30 +254,37 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
                 "SCREEN %d of %d: window at %@ on %@", index, screens.count,
                 NSStringFromRect(window.frame), window.screen?.localizedName ?? "-")
         } else {
-            if window.frame.origin == .zero { window.center() }
+            if let frame {
+                window.setFrame(frame, display: false)
+            } else if window.frame.origin == .zero {
+                window.center()
+            }
             window.makeKeyAndOrderFront(nil)
         }
         self.window = window
         // Only now, with the sidebar in place, may resizes reach us; the
         // saved frame is restored here for the same reason.
         window.delegate = self
-        // A check run must not move the real window's saved frame.
-        if !Diagnostics.quiet, ProcessInfo.processInfo.environment["CHA_TEST"] == nil {
+        // A check run must not move the real window's saved frame. The
+        // other windows keep theirs in the saved state.
+        if isFirst, !Diagnostics.quiet, ProcessInfo.processInfo.environment["CHA_TEST"] == nil {
             window.setFrameAutosaveName("cha.main")
         }
         followWindowWidth()
         window.placeTrafficLights()
-        Diagnostics.mark("window")
+        if isFirst { Diagnostics.mark("window") }
         applySpaceTint()
         installSwipeMonitor()
         installRecentTabsMonitor()
-        #if CHA_SYNC
-        sync = ChaSync(controller: self)
-        #endif
-        installReopen()
+        if isFirst {
+            #if CHA_SYNC
+            sync = ChaSync(controller: self)
+            #endif
+            installReopen()
+            // Spaces' own profiles get ready while the first page loads.
+            for profile in profiles { ChaTab.prepareProfile(profile.id.uuidString) }
+        }
         window.acceptsMouseMovedEvents = true
-        // Spaces' own profiles get ready while the first page loads.
-        for profile in profiles { ChaTab.prepareProfile(profile.id.uuidString) }
         appearanceObservation = window.observe(\.effectiveAppearance) { [weak self] _, _ in
             DispatchQueue.main.async { self?.applySpaceTint(animated: false) }
         }
@@ -293,7 +316,7 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     func applyPageShape() {
         contentWell?.layer?.cornerRadius = pageCornerRadius
         contentWell?.layer?.shadowOpacity = pageFillsScreen ? 0 : 0.22
-        for tab in liveTabs.values { tab.setCornerRadius(pageCornerRadius) }
+        for tab in ownTabs.values { tab.setCornerRadius(pageCornerRadius) }
     }
 
     // The same rectangle in screen coordinates, where a CEF window lives.
@@ -494,73 +517,59 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     func installReopen() {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            guard let self, !self.isQuitting, let window = self.window else { return }
-            if !window.isVisible || window.isMiniaturized {
-                self.showMainWindow()
+        ) { [weak store] _ in
+            // One observer for the app (the first window installs it): with
+            // no window on screen the one in front comes back.
+            guard let store, !store.isQuitting, let front = store.front, let window = front.window
+            else { return }
+            let shown = store.windows.contains { $0.window?.isVisible == true && $0.window?.isMiniaturized == false }
+            if !shown {
+                front.showMainWindow()
             } else if !window.isOnActiveSpace {
                 Diagnostics.tabLog("activated on another desktop: going to cha's window")
                 window.makeKeyAndOrderFront(nil)
-                self.activeTab?.focus()
+                front.activeTab?.focus()
             }
         }
     }
 
-    // Closing the only window quits, the same way ⌘Q does.
+    // Closing the only window quits, the same way ⌘Q does; with others
+    // open only this one goes (Windows.swift).
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        NSApp.terminate(nil)
-        return false
+        guard store.windows.count > 1, store.windows.contains(where: { $0 === self }) else {
+            NSApp.terminate(nil)
+            return false
+        }
+        closeThisWindow()
+        return true
+    }
+
+    // A closed window lets go of the shared state and of its views, which
+    // hold this controller (it would go on redrawing an unseen sidebar).
+    func windowWillClose(_ notification: Notification) {
+        guard !store.windows.contains(where: { $0 === self }) else { return }
+        storeChange = nil
+        appearanceObservation = nil
+        DispatchQueue.main.async { [window] in
+            window?.delegate = nil
+            window?.contentView = nil
+        }
     }
 
     // MARK: - Quitting
 
-    private(set) var isQuitting = false
-    var pendingCloses = 0
-    private var quitCompletion: (() -> Void)?
+    var isQuitting: Bool { store.isQuitting }
+    var pendingCloses: Int {
+        get { store.pendingCloses }
+        set { store.pendingCloses = newValue }
+    }
 
-    // Quitting looks instant: the state is saved and every window disappears
-    // at once, then the browsers close behind the scenes. Chromium only lets
-    // the message loop end once they have; a tab that never answers gets a
-    // couple of seconds.
+    // ⌘Q: every window and page (BrowserStore.prepareToQuit).
     func prepareToQuit(_ completion: @escaping () -> Void) {
-        guard !isQuitting else { return }
-        isQuitting = true
-        save()
-        history.save(wait: true)
-        tabText.save(wait: true)
-        closeCommandBar()
-        for tab in liveTabs.values {
-            if let native = tab.nativeWindow {
-                if native.parent != nil { window.removeChildWindow(native) }
-                native.orderOut(nil)
-            }
-        }
-        window?.orderOut(nil)
-        // Leaving the Dock says to other apps that cha is on its way out: the
-        // launcher (hop, Dock) waits for it to end instead of bringing forward
-        // a cha with nothing left to show.
-        if !Diagnostics.headless { NSApp.setActivationPolicy(.accessory) }
-        Diagnostics.mark("windows-hidden")
-
-        quitCompletion = completion
-        let little = LittleWindowController.open
-        for item in little { item.window.orderOut(nil) }
-        let peekTabs = peek.flatMap { $0.closed ? nil : $0.tab }.map { [$0] } ?? []
-        pendingCloses = liveTabs.count + little.count + peekTabs.count
-        let tabs = Array(liveTabs.values) + little.compactMap(\.tab) + peekTabs
-        if tabs.isEmpty { finishQuit() }
-        for tab in tabs { tab.close() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            self?.finishQuit()
-        }
+        store.prepareToQuit(completion)
     }
 
-    func finishQuit() {
-        guard let completion = quitCompletion else { return }
-        quitCompletion = nil
-        Diagnostics.mark("browsers-closed")
-        completion()
-    }
+    func finishQuit() { store.finishQuit() }
 
     // MARK: - Tabs
 
@@ -592,6 +601,12 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     }
 
     func activateTab(_ id: UUID?, transition: PageTransition = .fade) {
+        // A tab of a space another window shows opens there, in front.
+        if let id, let home = spaceContaining(id)?.id, let other = otherWindow(showing: home) {
+            other.bringToFront()
+            other.activateTab(id, transition: transition)
+            return
+        }
         if id != activeTabID {
             endPageFullscreen()
             closeFindBar()
@@ -618,6 +633,7 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
         if !keepRecency { update(tabID: id) { $0.lastActive = Date() } }
         addressText = data.url
 
+        takeOver(id)  // A favourite another window shows comes here.
         let tab = liveTab(id, url: data.url)
         refreshKeepsSite(id)
         contentWell?.isHidden = false
@@ -653,13 +669,14 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     func register(_ tab: ChaTab, as id: UUID) {
         tab.delegate = self
         tab.setCornerRadius(pageCornerRadius)
-        liveTabs[id] = tab
-        tabIDsByObject[ObjectIdentifier(tab)] = id
+        store.liveTabs[id] = tab
+        store.tabIDsByObject[ObjectIdentifier(tab)] = id
         pin(tab)
     }
 
     // A page may resize or move its own window (window.resizeTo); the shown
-    // one snaps back to the content area, the hidden ones don't matter.
+    // one snaps back to the content area, the hidden ones don't matter. The
+    // window holding the page then (it may move to another) does it.
     func pin(_ tab: ChaTab) {
         guard let native = tab.nativeWindow else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak tab] in
@@ -669,8 +686,8 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
         }
         for name in [NSWindow.didResizeNotification, NSWindow.didMoveNotification] {
             NotificationCenter.default.addObserver(forName: name, object: native, queue: .main) {
-                [weak self, weak native] _ in
-                guard let self, let native, !self.pinning,
+                [weak tab, weak native] _ in
+                guard let self = tab?.delegate as? BrowserController, let native, !self.pinning,
                     let id = self.liveTabs.first(where: { $0.value.nativeWindow === native })?.key,
                     id == self.activeTabID || self.activeTabID.flatMap({ self.splitPartner($0) }) == id,
                     native.parent != nil, !self.pageAnimating, !self.sidebarAnimating,
@@ -689,11 +706,7 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     }
 
     // A little window's page closed while quitting counts towards the wait.
-    func littleTabClosed() {
-        guard isQuitting else { return }
-        pendingCloses -= 1
-        if pendingCloses <= 0 { finishQuit() }
-    }
+    func littleTabClosed() { store.closedWhileQuitting() }
 
     // How the page changes: never a cut, never a show. A tab crossfades in
     // 100 ms, a space's page in 150 ms while the sidebar slides.
@@ -711,11 +724,15 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
         let target = pageFrame(for: tabID)
         // Split View: the other tab of the pair is shown beside it, at once.
         let partner = splitPartner(tabID)
-        if let partner, let data = tabData(partner) { liveTab(partner, url: data.url) }
+        takeOver(tabID)
+        if let partner {
+            takeOver(partner)
+            if let data = tabData(partner) { liveTab(partner, url: data.url) }
+        }
         var incoming: NSWindow?
         var beside: NSWindow?
         var outgoing: [NSWindow] = []
-        for (id, tab) in liveTabs {
+        for (id, tab) in ownTabs {
             guard let native = tab.nativeWindow else { continue }
             if id == tabID {
                 incoming = native
@@ -782,7 +799,7 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     }
 
     private func hidePage(_ native: NSWindow) {
-        if native.parent != nil { window?.removeChildWindow(native) }
+        native.parent?.removeChildWindow(native)
         native.orderOut(nil)
         native.alphaValue = 1
     }
@@ -796,6 +813,7 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
             hideAllTabs()
             return
         }
+        takeOver(id)
         liveTab(id, url: data.url)
         showOnly(tabID: id, transition: .slide(forward: forward))
     }
@@ -805,9 +823,9 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
 
     private func hideAllTabs() {
         contentWell?.isHidden = true
-        for tab in liveTabs.values {
+        for tab in ownTabs.values {
             guard let native = tab.nativeWindow else { continue }
-            if native.parent != nil { window.removeChildWindow(native) }
+            native.parent?.removeChildWindow(native)
             native.orderOut(nil)
         }
     }
@@ -815,32 +833,17 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     // Drops a tab's browser but keeps the tab: what ⌘W does to pinned tabs
     // and favourites in Arc.
     func unload(_ id: UUID) {
-        guard let tab = liveTabs.removeValue(forKey: id) else { return }
+        guard let tab = store.liveTabs.removeValue(forKey: id) else { return }
         forgetMedia(id)
-        tabIDsByObject.removeValue(forKey: ObjectIdentifier(tab))
-        if let native = tab.nativeWindow, native.parent != nil {
-            window.removeChildWindow(native)
-        }
+        store.tabIDsByObject.removeValue(forKey: ObjectIdentifier(tab))
+        if let native = tab.nativeWindow { native.parent?.removeChildWindow(native) }
         tab.end("tab")
         loadingTabs.remove(id)
     }
 
     func isLoaded(_ id: UUID) -> Bool { liveTabs[id] != nil }
 
-    // A page whose tab has left the model (no space or favourite has it)
-    // would run on unseen, sound and all, with no tab to close it from:
-    // it is closed, and noted in tabs.log. Checked once the change is
-    // over, so a tab moving between places is never caught halfway.
-    private var orphanSweepScheduled = false
-    private func scheduleOrphanSweep() {
-        guard !orphanSweepScheduled else { return }
-        orphanSweepScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            self?.orphanSweepScheduled = false
-            self?.closeOrphanPages()
-        }
-    }
-
+    // Pages whose tab left the model (BrowserStore sweeps after changes).
     func closeOrphanPages() {
         guard !isQuitting else { return }
         let known = Set(spaces.flatMap { $0.tabs.map(\.id) } + favorites.map(\.id))
@@ -861,7 +864,10 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
         if tabData(id)?.isPinned != true { unsplit(id) }
         if favorites.contains(where: { $0.id == id }) || tabData(id)?.isPinned == true {
             unload(id)
-            if activeSpace.activeTabID == id { activateNeighbor(of: id, in: activeSpace) }
+            // The window showing it (Claude may close a tab of another).
+            for window in store.windows where window.activeSpace.activeTabID == id {
+                window.activateNeighbor(of: id, in: window.activeSpace)
+            }
             return
         }
         guard var space = spaceContaining(id),
@@ -878,13 +884,13 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
             space.activeTabID = partner ?? next?.id
         }
         replace(space)
-        if space.id == activeSpaceID { activateTab(space.activeTabID) }
+        store.window(showing: space.id)?.activateTab(space.activeTabID)
     }
 
     // After ⌘W: the next of today's tabs, or nothing open at all. Pinned tabs
     // and favourites are never opened on their own (closing one after another
     // used to cycle through them forever).
-    private func activateNeighbor(of id: UUID, in space: SpaceData) {
+    func activateNeighbor(of id: UUID, in space: SpaceData) {
         let next = space.unpinnedTabs.first { $0.id != id }
         var space = space
         space.activeTabID = next?.id
@@ -913,13 +919,21 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
         var spaceID: UUID
         var index: Int
     }
-    var recentlyClosed: [ClosedTab] = [] {
-        didSet { if recentlyClosed.count > 50 { recentlyClosed.removeFirst() } }
+    var recentlyClosed: [ClosedTab] {
+        get { store.recentlyClosed }
+        set { store.recentlyClosed = newValue }
     }
 
     func reopenClosedTab() {
         guard let closed = recentlyClosed.popLast() else {
             NSSound.beep()
+            return
+        }
+        // Its space is in another window: it comes back there.
+        if let other = otherWindow(showing: closed.spaceID) {
+            recentlyClosed.append(closed)
+            other.bringToFront()
+            other.reopenClosedTab()
             return
         }
         var tab = closed.tab
@@ -1015,6 +1029,10 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
             space.activeTabID = space.unpinnedTabs.first?.id
             replace(space)
             activateTab(space.activeTabID)
+        }
+        // Another window showing that space with nothing open shows it.
+        if let other = otherWindow(showing: spaceID), other.activeTabID == tab.id {
+            other.activateTab(tab.id, transition: .none)
         }
     }
 
@@ -1277,11 +1295,17 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
             space.activeTabID = nil
         }
         replace(space)
-        if space.id == activeSpaceID { activateTab(space.activeTabID) }
+        store.window(showing: space.id)?.activateTab(space.activeTabID)
     }
 
     func restoreArchived(_ id: UUID) {
         guard let index = archive.firstIndex(where: { $0.id == id }) else { return }
+        // Its space is in another window: it comes back there.
+        if let spaceID = archive[index].spaceID, let other = otherWindow(showing: spaceID) {
+            other.bringToFront()
+            other.restoreArchived(id)
+            return
+        }
         let item = archive.remove(at: index)
         if let spaceID = item.spaceID, spaceID != activeSpaceID,
             spaces.contains(where: { $0.id == spaceID })
@@ -1316,17 +1340,6 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
             for t in spaces[s].tabs.indices where spaces[s].tabs[t].lastActive == nil {
                 spaces[s].tabs[t].lastActive = Date()
             }
-        }
-    }
-
-    // MARK: - Favicons
-
-    private func loadSavedFavicons() {
-        var cache: [String: NSImage] = [:]
-        for tab in favorites + spaces.flatMap(\.tabs) {
-            guard let host = tab.host else { continue }
-            if cache[host] == nil { cache[host] = FaviconStore.load(host: host) }
-            if let icon = cache[host] { favicons[tab.id] = icon }
         }
     }
 
@@ -1372,10 +1385,10 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
         let space = spaceContaining(id)
         guard space?.isSecret != true else { return }
         let spaceID = space?.id ?? activeSpaceID
-        if visitedURL[id] == url {
+        if store.visitedURL[id] == url {
             history.retitle(url, title: title, in: spaceID)
         } else {
-            visitedURL[id] = url
+            store.visitedURL[id] = url
             history.visit(url, title: title, in: spaceID)
         }
     }
@@ -1467,15 +1480,14 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
     func tabDidClose(_ tab: ChaTab) {
         if isQuitting {
             // The tab stays in the saved state; only its browser went away.
-            pendingCloses -= 1
-            if pendingCloses <= 0 { finishQuit() }
+            store.closedWhileQuitting()
             return
         }
         // Unloading already forgot the tab; only a page closing itself
         // (window.close()) arrives here with the tab still known.
         guard let id = tabIDsByObject[ObjectIdentifier(tab)] else { return }
-        liveTabs.removeValue(forKey: id)
-        tabIDsByObject.removeValue(forKey: ObjectIdentifier(tab))
+        store.liveTabs.removeValue(forKey: id)
+        store.tabIDsByObject.removeValue(forKey: ObjectIdentifier(tab))
         forgetMedia(id)
         closeTab(id)
     }
@@ -1515,24 +1527,7 @@ final class BrowserController: NSObject, ObservableObject, NSWindowDelegate,
         }
     }
 
-    func scheduleSave() {
-        guard !saveScheduled, !isQuitting else { return }
-        saveScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            self?.saveScheduled = false
-            self?.save()
-        }
-    }
+    func scheduleSave() { store.scheduleSave() }
 
-    func save() {
-        #if CHA_SYNC
-        sync?.schedulePush()
-        #endif
-        Persistence.save(
-            BrowserState(
-                spaces: spaces, activeSpaceID: activeSpaceID,
-                sidebarWidth: Double(sidebarWidth), sidebarFraction: Double(sidebarFraction),
-                favorites: favorites,
-                archive: archive, profiles: profiles))
-    }
+    func save() { store.save() }
 }

@@ -16,7 +16,8 @@ extension BrowserController {
         guard recentTabsMonitor == nil else { return }
         recentTabsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) {
             [weak self] event in
-            guard let self else { return event }
+            // Every window has one: the window in front answers.
+            guard let self, BrowserController.front === self else { return event }
             if event.type == .flagsChanged {
                 if !event.modifierFlags.contains(.control) { self.endRecentTabsCycle() }
                 return event

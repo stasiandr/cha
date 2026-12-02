@@ -235,6 +235,6 @@ final class CodesMenuDelegate: NSObject, NSMenuDelegate {
     weak var controller: BrowserController?
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        controller?.populateCodesMenu(menu)
+        (BrowserController.front ?? controller)?.populateCodesMenu(menu)
     }
 }

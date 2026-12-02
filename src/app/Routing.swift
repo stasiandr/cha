@@ -47,6 +47,10 @@ extension BrowserController {
     /// A link from another app: to its space by a rule, else a little window.
     func openFromOtherApp(_ url: String, over caller: NSRect?, callerWindow: Int?) {
         if let spaceID = RoutingStore.shared.space(for: url, in: spaces) {
+            // The window showing that space takes it.
+            if let other = otherWindow(showing: spaceID) {
+                return other.openFromOtherApp(url, over: caller, callerWindow: callerWindow)
+            }
             Diagnostics.linkLog("link routed to space \(space(spaceID)?.name ?? "?")")
             if spaceID != activeSpaceID { selectSpace(spaceID, animated: false) }
             newTab(url: url)

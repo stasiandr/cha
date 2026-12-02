@@ -216,6 +216,8 @@ struct BrowserState: Codable {
     var favorites: [TabData]?
     var archive: [ArchivedTab]?
     var profiles: [ProfileData]?
+    // Windows other than the first (Windows.swift); none in older files.
+    var windows: [SavedWindow]?
 
     static var initial: BrowserState {
         var space = SpaceData(
